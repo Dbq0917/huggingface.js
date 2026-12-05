@@ -20,6 +20,15 @@ export interface Options {
 	retry_on_error?: boolean;
 
 	/**
+	 * Maximum number of retries for a 503 (provider busy) response when
+	 * `retry_on_error` is not `false`. Defaults to 3. Retries use capped
+	 * exponential backoff and honor the `Retry-After` header; after the budget
+	 * is exhausted the 503 is surfaced as a provider error instead of retrying
+	 * forever (which previously left streaming callers spinning indefinitely).
+	 */
+	max_retries?: number;
+
+	/**
 	 * Custom fetch function to use instead of the default one, for example to use a proxy or edit headers.
 	 */
 	fetch?: typeof fetch;

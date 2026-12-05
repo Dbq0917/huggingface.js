@@ -5,6 +5,7 @@ import type { EventSourceMessage } from "../vendor/fetch-event-source/parse.js";
 import { getLines, getMessages } from "../vendor/fetch-event-source/parse.js";
 import { InferenceClientProviderApiError } from "../errors.js";
 import type { JsonObject } from "../vendor/type-fest/basic.js";
+import { delay } from "./delay.js";
 
 export interface ResponseWrapper<T> {
 	data: T;
@@ -12,6 +13,60 @@ export interface ResponseWrapper<T> {
 		url: string;
 		info: RequestInit;
 	};
+}
+
+/** Maximum number of 503 retries before the error is surfaced to the caller. */
+const DEFAULT_BUSY_MAX_RETRIES = 3;
+
+function busyRetryDelayMs(retryAttempt: number, response: Response): number {
+	const retryAfter = response.headers.get("retry-after");
+	if (retryAfter) {
+		const seconds = Number(retryAfter.trim());
+		if (Number.isFinite(seconds) && seconds >= 0) {
+			return Math.round(seconds * 1000);
+		}
+		const date = Date.parse(retryAfter);
+		if (Number.isFinite(date)) {
+			return Math.max(0, date - Date.now());
+		}
+	}
+	// Capped exponential backoff: 200ms, 400ms, 800ms, ... up to 2s.
+	return Math.min(2_000, 200 * 2 ** Math.max(0, retryAttempt - 1));
+}
+
+function busyRetryBudget(options?: Options): number {
+	if (options?.retry_on_error === false) {
+		return 0;
+	}
+	if (typeof options?.max_retries === "number" && Number.isFinite(options.max_retries) && options.max_retries >= 0) {
+		return Math.floor(options.max_retries);
+	}
+	return DEFAULT_BUSY_MAX_RETRIES;
+}
+
+/**
+ * Fetch with bounded 503 ("provider busy") retries. The previous implementation
+ * recursed forever with no delay, so a provider that kept returning busy left
+ * callers waiting indefinitely.
+ */
+async function fetchWithBusyRetry(
+	fetchFn: typeof fetch,
+	url: string,
+	info: RequestInit,
+	options?: Options,
+): Promise<Response> {
+	const maxRetries = busyRetryBudget(options);
+	let retryAttempt = 0;
+	while (true) {
+		const response = await fetchFn(url, info);
+		if (response.status === 503 && retryAttempt < maxRetries) {
+			await response.body?.cancel().catch(() => {});
+			await delay(busyRetryDelayMs(retryAttempt + 1, response), options?.signal);
+			retryAttempt += 1;
+			continue;
+		}
+		return response;
+	}
 }
 
 function bodyToJson(body?: BodyInit | null): JsonObject {
@@ -47,13 +102,9 @@ export async function innerRequest<T>(
 	},
 ): Promise<ResponseWrapper<T>> {
 	const { url, info } = await makeRequestOptions(args, providerHelper, options);
-	const response = await (options?.fetch ?? fetch)(url, info);
+	const response = await fetchWithBusyRetry(options?.fetch ?? fetch, url, info, options);
 
 	const requestContext: ResponseWrapper<T>["requestContext"] = { url, info };
-
-	if (options?.retry_on_error !== false && response.status === 503) {
-		return innerRequest(args, providerHelper, options);
-	}
 
 	if (!response.ok) {
 		const contentType = response.headers.get("Content-Type");
@@ -133,11 +184,8 @@ export async function* innerStreamingRequest<T>(
 	},
 ): AsyncGenerator<T> {
 	const { url, info } = await makeRequestOptions({ ...args, stream: true }, providerHelper, options);
-	const response = await (options?.fetch ?? fetch)(url, info);
+	const response = await fetchWithBusyRetry(options?.fetch ?? fetch, url, info, options);
 
-	if (options?.retry_on_error !== false && response.status === 503) {
-		return yield* innerStreamingRequest(args, providerHelper, options);
-	}
 	if (!response.ok) {
 		if (response.headers.get("Content-Type")?.startsWith("application/json")) {
 			const output = await response.json();
